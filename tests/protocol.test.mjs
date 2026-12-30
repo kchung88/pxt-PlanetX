@@ -7,7 +7,7 @@ import { createRequire } from "node:module"
 const require = createRequire(import.meta.url)
 let ts
 try {
-    ts = require("typescript") // in GitHub Actions kommt es mit "pxt target microbit"
+    ts = require("typescript") // GitHub Actions, siehe main.yml
 } catch {
     ts = require("../../pxt-microbit/node_modules/typescript")
 }

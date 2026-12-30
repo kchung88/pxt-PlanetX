@@ -22,7 +22,9 @@ jobs:
           npm install -g pxt
           pxt target microbit
       - name: test
-        run: node --test tests/protocol.test.mjs
+        run: |
+          npm install -g typescript@4.8.3
+          NODE_PATH=$(npm root -g) node --test tests/protocol.test.mjs
       - name: build
         run: |
           pxt install
