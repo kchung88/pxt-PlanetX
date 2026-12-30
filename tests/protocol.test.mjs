@@ -5,7 +5,12 @@ import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 
 const require = createRequire(import.meta.url)
-const ts = require("../../pxt-microbit/node_modules/typescript")
+let ts
+try {
+    ts = require("typescript") // in GitHub Actions kommt es mit "pxt target microbit"
+} catch {
+    ts = require("../../pxt-microbit/node_modules/typescript")
+}
 const quelle = readFileSync(new URL("../protocol.ts", import.meta.url), "utf8")
 const js = ts.transpileModule(quelle, { compilerOptions: { target: "ES2017" } }).outputText
 const p = new Function(js + "\nreturn PlanetX_IOT")()
