@@ -36,6 +36,18 @@ namespace PlanetX_IOT {
         }
         for (let i = 0; i < splits.length; i++) {
             let res = splits[i]
+            if (res.includes("+MQTTSUBRECV:")) {
+                // Only for the MQTT handler: the text may contain any other key.
+                const recv = msgHandlerMap["MQTTSUBRECV"]
+                if (recv && recv.type == 0) recv.handler(res)
+                continue
+            }
+            const line = res.trim()
+            if (line == "OK") {
+                commandResult = 1
+            } else if (line == "ERROR" || line == "FAIL") {
+                commandResult = 2
+            }
             Object.keys(msgHandlerMap).forEach(key => {
                 if (res.includes(key)) {
                     if (msgHandlerMap[key].type == 0) {
@@ -48,10 +60,41 @@ namespace PlanetX_IOT {
         }
     }
 
+    // Commands run one after another in the order they were called, otherwise answers get mixed up.
+    let commandNext = 0
+    let commandCurrent = 0
+    let commandResult = 0 // 0: waiting, 1: OK, 2: ERROR or FAIL
+
+    function lockCommand() {
+        const ticket = commandNext++
+        while (commandCurrent != ticket) basic.pause(5)
+    }
+
+    function unlockCommand() {
+        commandCurrent++
+    }
+
+    /**
+     * Send an AT command and wait until the module answers. Returns true for OK.
+     * Do not call it directly inside a registerMsgHandler handler, it would block the answer.
+     */
+    export function sendCommand(command: string, timeout: number = 1000): boolean {
+        lockCommand()
+        commandResult = 0
+        serial.writeString(`${command}\u000D\u000A`)
+        const end = input.runningTime() + timeout
+        while (commandResult == 0 && input.runningTime() < end) basic.pause(5)
+        const ok = commandResult == 1
+        unlockCommand()
+        return ok
+    }
+
     // write AT command with CR+LF ending
     export function sendAT(command: string, wait: number = 0) {
+        lockCommand()
         serial.writeString(`${command}\u000D\u000A`)
         basic.pause(wait)
+        unlockCommand()
     }
 
     export function registerMsgHandler(key: string, handler: (res: string) => void) {
@@ -85,16 +128,22 @@ namespace PlanetX_IOT {
     }
 
     export function sendRequest(command: string, key: string, wait: number = 1000): string {
+        lockCommand()
         serial.writeString(`${command}\u000D\u000A`)
-        return waitForResponse(key, wait)
+        const res = waitForResponse(key, wait)
+        unlockCommand()
+        return res
     }
 
     export function resetEsp8266() {
-        sendRequest("AT+RESTORE", "ready", 2000) // restore to factory settings
-        sendRequest("AT+RST", "ready", 2000) // rest
+        sendRequest("AT+RST", "ready", 3000)
+        sendCommand("ATE0") // no echo
+        // Otherwise the module joins the last network by itself after a reset. That collides
+        // with connectWifi and often leaves it without an IP address.
+        sendCommand("AT+CWAUTOCONN=0")
         // set to STA mode
-        if (sendRequest("AT+CWMODE=1", "OK") == null) {
-            sendRequest("AT+CWMODE=1", "OK")
+        if (!sendCommand("AT+CWMODE=1")) {
+            sendCommand("AT+CWMODE=1")
         }
     }
 
@@ -129,8 +178,8 @@ namespace PlanetX_IOT {
                 break;
         }
         serial.redirect(pin_tx, pin_rx, BaudRate.BaudRate115200)
-        serial.setTxBufferSize(128)
-        serial.setRxBufferSize(128)
+        serial.setTxBufferSize(250)
+        serial.setRxBufferSize(250)
         serial.onDataReceived(serial.delimiters(Delimiters.NewLine), serialDataHandler)
         resetEsp8266()
     }
@@ -149,8 +198,10 @@ namespace PlanetX_IOT {
         registerMsgHandler("WIFI GOT IP", () => wifi_connected = true)
         let retryCount = 3;
         while (true) {
-            sendAT(`AT+CWJAP="${ssid}","${pw}"`) // connect to Wifi router
-            pauseUntil(() => wifi_connected, 3500)
+            // connect to Wifi router, this takes about 5 s
+            if (sendCommand(`AT+CWJAP="${escapeAt(ssid)}","${escapeAt(pw)}"`, 15000)) {
+                pauseUntil(() => wifi_connected, 3500)
+            }
             if (wifi_connected == false && --retryCount > 0) {
                 resetEsp8266()
             } else {
@@ -195,6 +246,22 @@ namespace PlanetX_IOT {
     let mqtt_connected: boolean = false
     const mqtt_subHandlers: { [topic: string]: (message: string) => void } = {}
     const mqtt_subQos: { [topic: string]: number } = {}
+    let mqtt_willTopic = ""
+    let mqtt_willMessage = ""
+    let mqtt_connectHandler: () => void = null
+
+    function subscribe(topic: string) {
+        sendCommand(`AT+MQTTSUB=0,"${escapeAt(topic)}",${mqtt_subQos[topic]}`, 3000)
+    }
+
+    // The module forgets its subscriptions whenever the connection drops.
+    function onConnected() {
+        mqtt_connected = true
+        control.inBackground(() => {
+            Object.keys(mqtt_subQos).forEach(topic => subscribe(topic))
+            if (mqtt_connectHandler) mqtt_connectHandler()
+        })
+    }
 
 
     /*----------------------------------MQTT-----------------------*/
@@ -213,7 +280,32 @@ namespace PlanetX_IOT {
      * @param path MQTT connection path passed to the Wi-Fi module; use an empty string if not required.
      */
     export function setMQTT(scheme: SchemeList, clientID: string, username: string, password: string, path: string): void {
-        sendAT(`AT+MQTTUSERCFG=0,${scheme},"${clientID}","${username}","${password}",0,0,"${path}"`, 1000)
+        sendCommand(`AT+MQTTUSERCFG=0,${scheme},"${escapeAt(clientID)}","${escapeAt(username)}","${escapeAt(password)}",0,0,"${escapeAt(path)}"`, 2000)
+    }
+
+    /**
+     * Set the message the broker sends if this device disappears. Use it before connecting.
+     * @param topic MQTT topic name.
+     * @param message Message text, for example offline. The broker keeps it (retained).
+     */
+    //% subcategory=MQTT weight=28
+    //% blockId=setMQTTLastWill block="set last will topic: %topic message: %message"
+    //% topic.defl=topic/status message.defl=offline
+    //% color=#EA5532
+    export function setLastWill(topic: string, message: string): void {
+        mqtt_willTopic = topic
+        mqtt_willMessage = message
+    }
+
+    /**
+     * Run code after every connection to the broker, also after an automatic reconnect.
+     * @param handler Code to run when the connection is ready.
+     */
+    //% subcategory=MQTT weight=23
+    //% blockId=onMQTTConnected block="when MQTT broker connected"
+    //% color=#EA5532
+    export function onMqttConnected(handler: () => void): void {
+        mqtt_connectHandler = handler
     }
 
     /*
@@ -226,26 +318,27 @@ namespace PlanetX_IOT {
      * Connect to the MQTT broker.
      * @param host MQTT broker hostname or IP address.
      * @param port MQTT broker port number.
-     * @param reconnect Reconnect flag passed to the module: true sends 0, false sends 1.
+     * @param reconnect true: the module reconnects by itself after a lost connection.
      */
     export function connectMQTT(host: string, port: number, reconnect: boolean): void {
         registerMsgHandler("+MQTTDISCONNECTED", () => mqtt_connected = false)
-        registerMsgHandler("+MQTTCONNECTED", () => mqtt_connected = true)
+        registerMsgHandler("+MQTTCONNECTED", onConnected)
         registerMsgHandler("MQTTSUBRECV", (res) => {
-            const recvStringSplit = res.split(",", 4)
-            const topic = recvStringSplit[1].slice(1, -1)
-            const message = recvStringSplit[3].slice(0, -1)
-            mqtt_subHandlers[topic] && mqtt_subHandlers[topic](message)
+            const received = parseSubRecv(res)
+            if (!received) return
+            const handler = mqtt_subHandlers[received.topic]
+            // In the background, so that the handler can send commands itself.
+            if (handler) control.inBackground(() => handler(received.message))
         })
+        if (mqtt_willTopic) {
+            sendCommand(`AT+MQTTCONNCFG=0,60,0,"${escapeAt(mqtt_willTopic)}","${escapeAt(mqtt_willMessage)}",0,1`, 2000)
+        }
         let retryCount = 3
         do {
-            sendAT(`AT+MQTTCONN=0,"${host}",${port},${reconnect ? 0 : 1}`)
-            pauseUntil(() => mqtt_connected, 3500)
+            if (sendCommand(buildConnect(host, port, reconnect), 10000)) {
+                pauseUntil(() => mqtt_connected, 3500)
+            }
         } while (mqtt_connected == false && --retryCount > 0);
-        Object.keys(mqtt_subQos).forEach(topic => {
-            const qos = mqtt_subQos[topic]
-            sendAT(`AT+MQTTSUB=0,"${topic}",${qos}`, 1000)
-        })
     }
 
     /*
@@ -276,7 +369,26 @@ namespace PlanetX_IOT {
      * @param qos MQTT quality of service level: 0, 1 or 2.
      */
     export function publishMqttMessage(msg: string, topic: string, qos: QosList): void {
-        sendAT(`AT+MQTTPUB=0,"${topic}","${msg}",${qos},0`, 1000)
+        publish(msg, topic, qos, false)
+    }
+
+    /**
+     * Publish a message that the broker keeps for later subscribers. Returns true if the module accepted it.
+     * @param msg Message text to publish.
+     * @param topic MQTT topic name.
+     * @param qos MQTT quality of service level: 0, 1 or 2.
+     */
+    //% subcategory=MQTT weight=20
+    //% blockId=sendMQTTRetained block="publish retained %msg to Topic:%topic with Qos:%qos"
+    //% msg.defl=online topic.defl=topic/status
+    //% color=#EA5532
+    export function publishRetained(msg: string, topic: string, qos: QosList): boolean {
+        return publish(msg, topic, qos, true)
+    }
+
+    function publish(msg: string, topic: string, qos: number, retain: boolean): boolean {
+        const command = buildPublish(topic, msg, qos, retain)
+        return command != null && sendCommand(command, 3000)
     }
 
     /*
@@ -292,7 +404,8 @@ namespace PlanetX_IOT {
         removeMsgHandler("MQTTSUBRECV")
         removeMsgHandler("+MQTTDISCONNECTED")
         removeMsgHandler("+MQTTCONNECTED")
-        sendAT("AT+MQTTCLEAN=0", 500)
+        sendCommand("AT+MQTTCLEAN=0", 2000)
+        mqtt_connected = false
     }
 
     //% block="when Topic: %topic have new $message with Qos: %qos"
@@ -309,6 +422,7 @@ namespace PlanetX_IOT {
     export function MqttEvent(topic: string, qos: QosList, handler: (message: string) => void) {
         mqtt_subHandlers[topic] = handler
         mqtt_subQos[topic] = qos
+        if (mqtt_connected) subscribe(topic)
     }
 
 }

@@ -4,13 +4,13 @@
     "description": "The micro:bit new sensor series PlanetX(行星X) with RJ11 connection port by ELECFREAKS Co.ltd",
     "dependencies": {
         "core": "*",
-        "microphone": "*",
-        "pxt-PlanetX-AI": "github:elecfreaks/pxt-PlanetX-AI#v1.1.2"
+        "microphone": "*"
     },
     "files": [
         "README.md",
         "basic.ts",
         "display.ts",
+        "protocol.ts",
         "wifi.ts",
         "_locales/zh-CN/pxt-PlanetX-strings.json",
         "_locales/zh-CN/pxt-PlanetX-jsdoc-strings.json",
@@ -28,9 +28,7 @@
         "_locales/fr/pxt-PlanetX-jsdoc-strings.json",
         "_locales/cs/pxt-PlanetX-strings.json",
         "_locales/cs/pxt-PlanetX-jsdoc-strings.json",
-        "main.ts",
-        "dstemp.ts",
-        "dstemp.cpp"
+        "main.ts"
     ],
     "testFiles": [
         "test.ts"

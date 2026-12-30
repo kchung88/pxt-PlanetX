@@ -9,18 +9,22 @@ jobs:
 
     strategy:
       matrix:
-        node-version: [8.x]
+        node-version: [22.x]
 
     steps:
-      - uses: actions/checkout@v1
+      - uses: actions/checkout@v4
       - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v1
+        uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
       - name: npm install
         run: |
           npm install -g pxt
           pxt target microbit
+      - name: test
+        run: |
+          npm install -g typescript@4.8.3
+          NODE_PATH=$(npm root -g) node --test tests/protocol.test.mjs
       - name: build
         run: |
           pxt install
